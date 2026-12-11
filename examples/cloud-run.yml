@@ -1,0 +1,72 @@
+name: Keyless Cloud Run release lab
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: cloud-run-keyless-lab
+  cancel-in-progress: false
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Verify the demo API
+        run: GO111MODULE=off GOTOOLCHAIN=local go test -v ./...
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PROJECT: ${{ vars.GCP_PROJECT }}
+      REGION: ${{ vars.GCP_REGION }}
+      REPOSITORY: ${{ vars.GCP_ARTIFACT_REPOSITORY }}
+      SERVICE: ${{ vars.CLOUD_RUN_SERVICE }}
+      RUNTIME_SA: ${{ vars.GCP_RUNTIME_SERVICE_ACCOUNT }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Build static app and verify lab scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${PROJECT:?}" "${REGION:?}" "${REPOSITORY:?}" "${RUNTIME_SA:?}"
+          [[ "$SERVICE" =~ ^cr-keyless-[a-z0-9]{2,20}$ ]]
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOTOOLCHAIN=local go build -trimpath -ldflags="-s -w" -o demo main.go
+      - name: Authenticate using GitHub OIDC
+        uses: google-github-actions/auth@v3
+        with:
+          project_id: ${{ vars.GCP_PROJECT }}
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v3
+      - name: Push image and deploy by digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          host="${REGION}-docker.pkg.dev"
+          image="$host/$PROJECT/$REPOSITORY/keyless-demo"
+          tag="$image:$GITHUB_SHA"
+          gcloud auth configure-docker "$host" --quiet
+          docker build --platform linux/amd64 --provenance=false --sbom=false -t "$tag" .
+          docker push "$tag"
+          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$tag")
+          [[ "$digest" == "$image"@sha256:* ]]
+          gcloud run deploy "$SERVICE" --image "$digest" --project "$PROJECT" --region "$REGION" \
+            --service-account "$RUNTIME_SA" --min-instances=0 --max-instances=2 \
+            --set-env-vars "DEMO_VERSION=${GITHUB_SHA:0:12},DEMO_FAIL=0" --quiet
+          rev=$(gcloud run services describe "$SERVICE" --project "$PROJECT" --region "$REGION" --format='value(status.latestReadyRevisionName)')
+          test -n "$rev"
+          actual=$(gcloud run revisions describe "$rev" --project "$PROJECT" --region "$REGION" --format='value(status.imageDigest)')
+          [[ "$actual" == *"${digest#*@}" ]]
+          printf 'Verified ready revision: %s\nVerified image: %s\n' "$rev" "${digest#*@}"
